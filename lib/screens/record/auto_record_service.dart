@@ -965,23 +965,37 @@ class AutoRecordService {
       }
     }
 
+    // v2.4.3（C 方案）：支付中/结果页的营销券文案整页误入队——
+    // 「使用密码，…支付成功得0.50元公交地铁多次券，…订单金额，¥ 137.00」会把订单金额或
+    // 券面额当实付（2026-12-06 实例：订单 137.00 被记成一笔假流水）。
+    // 「支付成功得X元…券/红包/立减金」是支付宝营销话术，不是支付完成通知，直接跳过。
+    final couponRe = RegExp(r'支付成功得[0-9.]+元[^¥￥]{0,40}(?:券|红包|立减金)');
+    if (couponRe.hasMatch(text)) {
+      recordLog('AI解析跳过:营销券文案 text=${text.substring(0, text.length < 80 ? text.length : 80)}');
+      return null;
+    }
+
     // ---- ② 金额提取（优先级：实付/支付/付款金额 > 紧跟支付词的 ¥ > 首个 ¥） ----
     double? amount;
     final amtRe = RegExp(r'[¥￥]\s*([0-9]+(?:\.[0-9]{1,2})?)');
     // v1.5.5：补充「29.30 人民币」「人民币29.30」等无 ¥、无"元"的银行/碰一碰文案
     final amtYuanRe = RegExp(r'([0-9]+(?:\.[0-9]{1,2})?)\s*(?:元|人民币)');
     final amtRmbPreRe = RegExp(r'(?:人民币|RMB)\s*([0-9]+(?:\.[0-9]{1,2})?)');
+    // v2.4.3（A 方案）修复：旧写法「支付成功[^¥￥]{0,8}」的 {0,8} 能吞数字——
+    // 「支付成功通知 账户386***…付款24.00元」回溯捕到「6」（记 6.00，应 24.00）、
+    // 「支付成功，136.95，￥137.00」吞「，13」捕到「6.95」（应 136.95）。
+    // 改为：支付成功 后必须紧跟标点/空白分隔符（可带「金额/实付」连接词），不允许吞任何字。
     final paidRe = RegExp(
-        r'(?:实付|实际支付|支付金额|付款金额|实付金额|支付成功[^¥￥]{0,8})(?:[¥￥]\s*)?([0-9]+(?:\.[0-9]{1,2})?)');
+        r'(?:实付|实际支付|支付金额|付款金额|实付金额)[：:\s]*(?:[¥￥]\s*)?([0-9]+(?:\.[0-9]{1,2})?)|支付成功[：:，,\s]+(?:金额为?|实付)?[：:，,\s]*(?:[¥￥]\s*)?([0-9]+(?:\.[0-9]{1,2})?)');
     // 1) 实付/支付金额 上下文
     final paidM = paidRe.firstMatch(text);
     if (paidM != null) {
-      final v = double.tryParse(paidM.group(1) ?? '');
+      final v = double.tryParse(paidM.group(1) ?? paidM.group(2) ?? '');
       if (v != null && v > 0) amount = v;
     }
-    // 2) "¥xx" 且前文紧跟支付/付款/成功
+    // 2) "¥xx" 且前文紧跟支付/付款/成功（v2.4.3：间隔同样禁止吞数字/小数点，防同类截断）
     if (amount == null) {
-      final m = RegExp(r'(?:支付|付款|成功|实付)[^¥￥\n]{0,10}[¥￥]\s*([0-9]+(?:\.[0-9]{1,2})?)')
+      final m = RegExp(r'(?:支付|付款|成功|实付)[^\d¥￥.\n]{0,10}[¥￥]\s*([0-9]+(?:\.[0-9]{1,2})?)')
           .firstMatch(text);
       if (m != null) {
         final v = double.tryParse(m.group(1) ?? '');
@@ -996,6 +1010,36 @@ class AutoRecordService {
       if (m != null) {
         final v = double.tryParse(m.group(1) ?? '');
         if (v != null && v > 0) amount = v;
+      }
+    }
+    // 3.5) v2.4.3（B 方案）立减/优惠上下文校正：
+    // 「支付成功 ￥137.00，-￥0.05」这类通知里 ¥X 是订单金额、实际扣款 = X - 立减，
+    // 直接捕获会拿到订单金额（2026-12-06 实例：应 136.95 记成 137.00）。
+    // 规则：文本同时出现「￥X … -￥Y」紧邻对（或「订单金额￥X」+「立减/优惠￥Y」）
+    // 且 X > Y 时，若直接捕获缺失或恰好等于订单金额 X，则改为 X - Y（保留 2 位小数）。
+    // ⚠️ 必须放在第 4 步裸数字兜底之前：否则 -￥0.05 里的 0.05 会被裸数字抓去当金额。
+    final dedPairRe = RegExp(
+        r'[¥￥]\s*([0-9]+(?:\.[0-9]{1,2})?)\s*[，,]?\s*[-−]\s*[¥￥]\s*([0-9]+(?:\.[0-9]{1,2})?)');
+    final orderAmtRe = RegExp(r'(?:订单金额|商品金额|订单总额)[：:，,\s]*[¥￥]?\s*([0-9]+(?:\.[0-9]{1,2})?)');
+    final dedAmtRe = RegExp(r'(?:立减|优惠|红包抵扣|折扣)[：:，,\s]*[-−]?[¥￥]?\s*([0-9]+(?:\.[0-9]{1,2})?)');
+    final pairM = dedPairRe.firstMatch(text);
+    if (pairM != null) {
+      final o = double.tryParse(pairM.group(1) ?? '');
+      final d = double.tryParse(pairM.group(2) ?? '');
+      if (o != null && d != null && d > 0 && o > d) {
+        final actual = double.parse((o - d).toStringAsFixed(2));
+        if (amount == null || amount == o) amount = actual;
+      }
+    } else {
+      final oM = orderAmtRe.firstMatch(text);
+      final dM = dedAmtRe.firstMatch(text);
+      if (oM != null && dM != null) {
+        final o = double.tryParse(oM.group(1) ?? '');
+        final d = double.tryParse(dM.group(1) ?? '');
+        if (o != null && d != null && d > 0 && o > d) {
+          final actual = double.parse((o - d).toStringAsFixed(2));
+          if (amount == null || amount == o) amount = actual;
+        }
       }
     }
     // 4) 强信号下识别裸数字（X.XX 两位小数）：支付宝'转账红包'类通知故意不显示金额文字，
