@@ -13,6 +13,12 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+      # 2026-12-09：ubuntu-latest 默认 JDK 升到 25（class file major 69），Gradle 7.6.3
+      # 不支持导致 "Unsupported class file major version 69" 构建失败——固定 temurin 17
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.22.3'
