@@ -35,6 +35,16 @@ class _HomePageState extends ConsumerState<HomePage> {
   List<Category> _cats = [];
   bool _loading = true;
 
+  /// 当前列表里装的是哪个月的数据（yyyyMM），0 = 尚未加载。
+  /// v2.4.4：同月刷新（改流水后 / 切回前台同步后 / 下拉刷新）不再把列表换成
+  /// 「加载中」占位——占位会让列表高度瞬间归零、滚动位置被重置到顶部，
+  /// 用户翻到月中某天改一笔流水或切出去再切回来，就被弹回最新一天。
+  int _dataMonth = 0;
+  /// 刷新请求序号：只认最后一次请求的结果（快速翻月时防止旧月份数据后到覆盖）
+  int _loadSeq = 0;
+
+  int get _monthKey => _month.year * 12 + _month.month;
+
   @override
   void initState() {
     super.initState();
@@ -51,6 +61,8 @@ class _HomePageState extends ConsumerState<HomePage> {
 
   Future<void> _load() async {
     if (!mounted) return;
+    final key = _monthKey;
+    final seq = ++_loadSeq;
     setState(() => _loading = true);
     try {
       final api = ref.read(localApiProvider);
@@ -60,16 +72,17 @@ class _HomePageState extends ConsumerState<HomePage> {
       // 推导，缺流水的归属人不会出现在候选项里（顶部收支走 _overview 的 SQL 聚合不受影响）
       final flows = await api.getAllFlows(start: _rangeStart(), end: _rangeEnd());
       final cats = await api.getCategories();
-      if (mounted) {
+      if (mounted && seq == _loadSeq) {
         setState(() {
           _overview = ov;
           _flows = flows;
           _cats = cats;
+          _dataMonth = key;
           _loading = false;
         });
       }
     } catch (e) {
-      if (mounted) {
+      if (mounted && seq == _loadSeq) {
         setState(() => _loading = false);
         toast(e.toString().replaceFirst('ApiException: ', ''));
       }
@@ -499,7 +512,9 @@ class _HomePageState extends ConsumerState<HomePage> {
                 child: CustomScrollView(
                   physics: const AlwaysScrollableScrollPhysics(),
                   slivers: [
-                    _loading
+                    // 首次加载 / 切换月份 → 显示加载占位（列表自然回到顶部）；
+                    // 同月刷新 → 保留现有列表与滚动位置
+                    _loading && _dataMonth != _monthKey
                         ? const SliverFillRemaining(
                             hasScrollBody: false,
                             child: Center(child: CircularProgressIndicator()),
